@@ -10,6 +10,9 @@
 #include <stdbool.h>
 #include <time.h>
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
 #include "vdo-stream.h"
 #include "vdo-frame.h"
 #include "vdo-types.h"
@@ -142,9 +145,7 @@ static DWORD FOURCC(const char* str) {
 }
 
 static cJSON *ArchiveList = NULL;
-// Guards ArchiveList. It's touched from the http-thread (manual archive/delete actions, the
-// GET archive endpoint) and from the GLib main-loop thread (automatic midnight archiving via
-// check_midnight -> Recordings_Archive, and now the background archive-media thread below).
+// Guards ArchiveList across HTTP, archive workers and scheduled retention cleanup.
 // Recursive because Retention_Cleanup() calls Recordings_Delete_Archive() while already holding it.
 static GRecMutex archive_list_mutex;
 
@@ -226,17 +227,24 @@ static void write_avi_header(FILE* f, DWORD frames, DWORD totalJPEGSize, DWORD w
 static size_t write_avi_frame(FILE* f, const unsigned char* data, size_t size);
 static int avi_add_index_entry(FILE* file, unsigned int frame, unsigned int jpeg_size);
 static void ensure_profile_directory(const char* profileId);
-int Recordings_Archive(const char *profileID);
+static int Archive_Sealed(const cJSON* sealed);
 static void ensure_directory(const char *path);
-static void replace_spaces_with_underscores(char *str);
 static void load_archive_list();
-static void save_archive_list();
+static int save_archive_list(void);
 static void update_avi_fps(FILE* f, unsigned int fps);
 int Recordings_Delete_Archive(const char* filename);
 
 static int stream_file_response(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request, const char* path, const char* content_type, const char* disposition, const char* filename);
 static void normalize_mp4_filename(char* out, size_t out_len, const char* filename);
-static void build_timestamped_export_filename(char* out, size_t out_len, const char* profile_name);
+static int build_download_filename(char* out, size_t out_len, const char* profile_name,
+                                   double date_ms, double first_ms, double last_ms,
+                                   int archive_style);
+static int archive_file_is_staged(const char* staged, const char* published) {
+    struct stat source, target;
+    return lstat(staged, &source) == 0 && lstat(published, &target) == 0 &&
+           S_ISREG(source.st_mode) && S_ISREG(target.st_mode) &&
+           source.st_dev == target.st_dev && source.st_ino == target.st_ino;
+}
 
 // Background job wrappers for anything that can trigger a slow ffmpeg pass (generate_mp4() in
 // media.c). The app's HTTP handling is a single thread processing one FastCGI request at a time
@@ -344,53 +352,6 @@ static void Set_Archive_Status_Done(int ok, const char* message) {
     ACAP_STATUS_SetString("mediaJob", "message", message ? message : (ok ? "Recording archived" : "Archive failed"));
 }
 
-/* generate_mp4() takes encode_mutex with a trylock, so an archive asked for while the hourly
-   sweep is mid-batch fails on the spot with "already running" - and a sweep on a large recording
-   holds that lock for minutes (front: an export whose ffmpeg alone ran 127s, and the merge after
-   it longer still). Both callers therefore wait rather than fail: what the encoder is busy with
-   will finish, and an archive that is a few minutes late is an archive.
-
-   The two differ only in how long they are willing to wait and whether anyone is watching: a
-   person who pressed Archive gets the wait reported and a shorter limit, the midnight run has
-   nobody watching and a whole night. */
-static int archive_waiting_for_encoder(const char* profile_id, int attempts, int interval_s,
-                                       int report_progress, const char* who) {
-    int result = -1;
-    for (int attempt = 0; attempt < attempts; attempt++) {
-        if (ACAP_Shutdown_Requested()) {
-            return -1;
-        }
-        result = Recordings_Archive(profile_id);
-        if (result == 0 || !strstr(media_last_error(), "already running")) {
-            return result;
-        }
-
-        if (attempt + 1 >= attempts) {
-            break;
-        }
-
-        LOG_WARN("%s: encode busy, waiting %ds profile=%s attempt=%d/%d\n", who, interval_s,
-                 profile_id, attempt + 1, attempts);
-        if (report_progress) {
-            // Otherwise the dialog reads "Processing..." while nothing appears to happen.
-            ACAP_STATUS_SetString("mediaJob", "stage", "Waiting for the encoder to finish");
-        }
-        for (int elapsed_ms = 0; elapsed_ms < interval_s * 1000; elapsed_ms += 100) {
-            if (ACAP_Shutdown_Requested()) {
-                return -1;
-            }
-            g_usleep(100 * 1000);
-        }
-    }
-    return result;
-}
-
-// A person is waiting on this one, so it gives up after 10 minutes rather than an hour - but it
-// does wait. Failing instantly is what made "Archive" look broken when the only thing wrong was
-// that housekeeping had the encoder.
-#define ARCHIVE_MANUAL_RETRY_ATTEMPTS 40
-#define ARCHIVE_MANUAL_RETRY_INTERVAL_S 15
-
 static gpointer Archive_Media_Thread(gpointer user_data) {
     ArchiveTask* task = (ArchiveTask*)user_data;
     if (!task) {
@@ -400,16 +361,23 @@ static gpointer Archive_Media_Thread(gpointer user_data) {
     }
 
     LOG("%s: start profile=%s\n", __func__, task->profile_id);
-    int result = archive_waiting_for_encoder(task->profile_id, ARCHIVE_MANUAL_RETRY_ATTEMPTS,
-                                             ARCHIVE_MANUAL_RETRY_INTERVAL_S, 1, __func__);
+    media_storage_transaction_lock();
+    cJSON* profile = Timelapse_Get_Profile(task->profile_id);
+    g_autofree char* archive_id = NULL;
+    int sealed = profile ? recording_store_seal(profile, ACAP_DEVICE_Timestamp(), 1, &archive_id) : -1;
+    cJSON_Delete(profile);
+    cJSON* pending = sealed == 1 ? recording_store_pending_snapshot() : NULL;
+    cJSON* entry = archive_id ? cJSON_GetObjectItemCaseSensitive(pending, archive_id) : NULL;
+    int result = entry ? Archive_Sealed(entry) : -1;
+    cJSON_Delete(pending);
+    media_storage_transaction_unlock();
     if (result == 0) {
         LOG("%s: done profile=%s\n", __func__, task->profile_id);
         Set_Archive_Status_Done(1, "Recording archived");
     } else {
         LOG_WARN("%s: failed profile=%s err=%s\n", __func__, task->profile_id, media_last_error());
-        Set_Archive_Status_Done(0, strstr(media_last_error(), "already running")
-                                       ? "The camera is still busy building video. Try again shortly."
-                                       : "Failed to archive recording");
+        Set_Archive_Status_Done(0, sealed == 1 ? "Archive not saved; queued for retry."
+                                              : "No recording could be sealed for archive.");
     }
 
     g_free(task);
@@ -448,64 +416,17 @@ static int Queue_Archive_Media(const char* profile_id) {
     return 1;
 }
 
-// Dedicated path for the automatic midnight sweep (see check_midnight below). Unlike
-// Queue_Archive_Media (one HTTP-triggered profile per call), this walks every due profile
-// sequentially inside a single background thread, so multiple profiles archiving on the same
-// night don't spawn concurrent threads that fight each other for encode_mutex. It also retries
-// on "already running" - generate_mp4()'s encode_mutex is a non-blocking trylock, so a collision
-// with the hourly chunk-sweep or a user-triggered Refresh/Preview/Export would otherwise make
-// Recordings_Archive() fail instantly with no retry, silently skipping that profile's archive
-// for a full 24h (recording_due_for_archive() has no memory of a prior failed attempt).
-
-// Set for as long as a midnight run is walking its profiles, including the gaps between them.
-// The hourly sweep steps aside while it is set: a sweep that starts in one of those gaps takes
-// encode_mutex for as long as its batch needs (250s on a busy recording, measured), and every
-// remaining profile of the night then fails and is skipped until tomorrow. One collision could
-// take out a whole night's batch, not just the profile that hit it.
-static gint midnight_archive_active = 0;
-
-// Nothing about an archive is urgent, it only must not be skipped: a missed night loses that
-// day's boundary for good. So it waits out whatever holds the encoder - typically a sweep that
-// started just before midnight - instead of giving up. 5 attempts 2s apart could not outlast a
-// single batch and did not.
-#define ARCHIVE_BUSY_RETRY_ATTEMPTS 30
-#define ARCHIVE_BUSY_RETRY_INTERVAL_S 60
-
-static gpointer Midnight_Archive_Thread(gpointer user_data) {
-    GPtrArray* profile_ids = (GPtrArray*)user_data;
-    if (!profile_ids) {
-        g_atomic_int_set(&midnight_archive_active, 0);
-        ACAP_Background_Job_End();
-        return NULL;
-    }
-
-    while (!media_job_try_admit()) {
-        if (ACAP_Shutdown_Requested()) {
-            g_ptr_array_free(profile_ids, TRUE);
-            g_atomic_int_set(&midnight_archive_active, 0);
-            ACAP_Background_Job_End();
-            return NULL;
-        }
-        g_usleep(100 * 1000);
-    }
-
-    for (guint i = 0; i < profile_ids->len; i++) {
-        if (ACAP_Shutdown_Requested()) {
-            break;
-        }
-        const char* profile_id = (const char*)g_ptr_array_index(profile_ids, i);
-        int result = archive_waiting_for_encoder(profile_id, ARCHIVE_BUSY_RETRY_ATTEMPTS,
-                                                 ARCHIVE_BUSY_RETRY_INTERVAL_S, 0, __func__);
-        if (result == 0) {
-            LOG("%s: archived profile=%s\n", __func__, profile_id);
-        } else {
-            LOG_WARN("%s: giving up on midnight archive profile=%s err=%s\n", __func__, profile_id, media_last_error());
+static gpointer Pending_Archive_Thread(gpointer user_data) {
+    cJSON* pending = user_data;
+    media_storage_transaction_lock();
+    for (cJSON* entry = pending->child; entry && !ACAP_Shutdown_Requested(); entry = entry->next) {
+        if (Archive_Sealed(entry) != 0) {
+            LOG_WARN("%s: archive %s remains queued for retry\n", __func__, entry->string);
         }
     }
-
-    g_ptr_array_free(profile_ids, TRUE);
+    media_storage_transaction_unlock();
+    cJSON_Delete(pending);
     media_job_release();
-    g_atomic_int_set(&midnight_archive_active, 0);
     ACAP_Background_Job_End();
     return NULL;
 }
@@ -804,15 +725,6 @@ static int append_file(const char *source, const char *destination) {
     return 0;
 }
 
-// Helper function to replace spaces with underscores in a string
-static void replace_spaces_with_underscores(char *str) {
-    for (char *p = str; *p; ++p) {
-        if (*p == ' ') {
-            *p = '_';
-        }
-    }
-}
-
 static void load_archive_list() {
 	LOG_TRACE("%s: Entry",__func__);
     g_rec_mutex_lock(&archive_list_mutex);
@@ -859,37 +771,71 @@ static void load_archive_list() {
     g_rec_mutex_unlock(&archive_list_mutex);
 }
 
-// Function to save the archive list to recordings.json
-static void save_archive_list() {
+/* Returns -1 if the rename succeeded but directory synchronization failed. */
+static int save_archive_list(void) {
 	LOG_TRACE("%s: Entry",__func__);
     char archive_dir[PATH_MAX_LEN];
     char path[PATH_MAX_LEN];
+    char temp_path[PATH_MAX_LEN + 16];
     char error[256];
     if (!storage_archive_dir(archive_dir, sizeof(archive_dir)) ||
         !storage_archive_index_path(path, sizeof(path))) {
         LOG_WARN("%s: Failed to build archive index path\n", __func__);
-        return;
+        return 0;
     }
 
     if (!storage_ensure_directory(archive_dir, error, sizeof(error))) {
         LOG_WARN("%s: Failed to prepare archive directory: %s\n", __func__, error);
-        return;
+        return 0;
     }
 
     g_rec_mutex_lock(&archive_list_mutex);
     char *jsonString = cJSON_PrintUnformatted(ArchiveList);
-    g_rec_mutex_unlock(&archive_list_mutex);
     if (!jsonString) {
-        return;
+        LOG_WARN("%s: Failed to serialize archive index\n", __func__);
+        g_rec_mutex_unlock(&archive_list_mutex);
+        return 0;
     }
 
-    FILE *file = fopen(path, "w");
-    if (file) {
-        fwrite(jsonString, strlen(jsonString), 1, file);
-        fclose(file);
+    int n = snprintf(temp_path, sizeof(temp_path), "%s.tmp.XXXXXX", path);
+    int fd = n > 0 && (size_t)n < sizeof(temp_path) ? g_mkstemp(temp_path) : -1;
+    FILE *file = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!file) {
+        LOG_WARN("%s: Failed to create temporary archive index: %s\n", __func__, strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+            unlink(temp_path);
+        }
+        free(jsonString);
+        g_rec_mutex_unlock(&archive_list_mutex);
+        return 0;
     }
 
+    size_t len = strlen(jsonString);
+    int ok = fwrite(jsonString, 1, len, file) == len && fflush(file) == 0 &&
+             fsync(fileno(file)) == 0;
+    if (fclose(file) != 0) {
+        ok = 0;
+    }
     free(jsonString);
+    if (!ok || rename(temp_path, path) != 0) {
+        LOG_WARN("%s: Failed to write archive index: %s\n", __func__, strerror(errno));
+        unlink(temp_path);
+        g_rec_mutex_unlock(&archive_list_mutex);
+        return 0;
+    }
+
+    int dir_fd = open(archive_dir, O_RDONLY | O_DIRECTORY);
+    ok = dir_fd >= 0 && fsync(dir_fd) == 0;
+    if (dir_fd >= 0) {
+        close(dir_fd);
+    }
+    if (!ok) {
+        LOG_WARN("%s: Archive index was renamed but directory sync failed: %s\n",
+                 __func__, strerror(errno));
+    }
+    g_rec_mutex_unlock(&archive_list_mutex);
+    return ok ? 1 : -1;
 }
 
 static void Retention_Cleanup() {
@@ -903,9 +849,6 @@ static void Retention_Cleanup() {
 	}
     cJSON_Delete(settings);
 
-
-    // Get current time
-    time_t now = time(NULL);
 
     g_rec_mutex_lock(&archive_list_mutex);
 
@@ -928,8 +871,7 @@ static void Retention_Cleanup() {
 			if (age_in_days >= retentionMonths * 31) {
 				const char* filename = cJSON_GetObjectItem(archive, "filename")->valuestring;
 				LOG("Removing archived recording %s\n",filename);
-				Recordings_Delete_Archive(filename);
-				archive = ArchiveList->child;
+				archive = Recordings_Delete_Archive(filename) ? ArchiveList->child : archive->next;
 			} else {
 				archive = archive->next;
 			}
@@ -939,63 +881,6 @@ static void Retention_Cleanup() {
     }
 
     g_rec_mutex_unlock(&archive_list_mutex);
-}
-
-static int days_in_month(int year, int month) {
-    static const int days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (month == 2) {
-        int leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-        return leap ? 29 : 28;
-    }
-    if (month < 1 || month > 12) {
-        return 31;
-    }
-    return days[month - 1];
-}
-
-static const char* profile_archive_schedule(cJSON* profile) {
-    const char* schedule = cJSON_GetStringValue(profile ? cJSON_GetObjectItem(profile, "archiveSchedule") : NULL);
-    if (!schedule) {
-        return "monthly";
-    }
-    if (strcmp(schedule, "none") == 0 || strcmp(schedule, "daily") == 0 || strcmp(schedule, "weekly") == 0 || strcmp(schedule, "monthly") == 0) {
-        return schedule;
-    }
-    return "monthly";
-}
-
-static int recording_due_for_archive(const char* profile_id, cJSON* recording, GDateTime* now) {
-    cJSON* first = recording ? cJSON_GetObjectItem(recording, "first") : NULL;
-    if (!profile_id || !first || first->valuedouble <= 0 || !now) {
-        return 0;
-    }
-
-    cJSON* profile = Timelapse_Get_Profile(profile_id);
-    if (!profile) {
-        LOG_WARN("%s: No profile found for active recording %s\n", __func__, profile_id);
-        return 0;
-    }
-
-    char schedule[32];
-    g_strlcpy(schedule, profile_archive_schedule(profile), sizeof(schedule));
-    cJSON_Delete(profile);
-
-    if (strcmp(schedule, "none") == 0) {
-        return 0;
-    }
-
-    if (strcmp(schedule, "daily") == 0) {
-        return 1;
-    }
-
-    if (strcmp(schedule, "weekly") == 0) {
-        return g_date_time_get_day_of_week(now) == 7;
-    }
-
-    int year = g_date_time_get_year(now);
-    int month = g_date_time_get_month(now);
-    int day = g_date_time_get_day_of_month(now);
-    return day == days_in_month(year, month);
 }
 
 int Recordings_Clear(const char* profileId) {
@@ -1040,9 +925,13 @@ static void normalize_mp4_filename(char* out, size_t out_len, const char* filena
     }
 }
 
-static void build_timestamped_export_filename(char* out, size_t out_len, const char* profile_name) {
-    if (!out || out_len == 0) {
-        return;
+static int build_download_filename(char* out, size_t out_len, const char* profile_name,
+                                   double date_ms, double first_ms, double last_ms,
+                                   int archive_style) {
+    if (!out || !out_len || !isfinite(date_ms) || date_ms <= 0 ||
+        !isfinite(first_ms) || first_ms <= 0 || !isfinite(last_ms) || last_ms < first_ms) {
+        LOG_WARN("%s: Invalid recording timestamps\n", __func__);
+        return 0;
     }
 
     const char* source_name = (profile_name && profile_name[0]) ? profile_name : "timelapse";
@@ -1064,17 +953,22 @@ static void build_timestamped_export_filename(char* out, size_t out_len, const c
         snprintf(safe_name, sizeof(safe_name), "timelapse");
     }
 
-    time_t now = time(NULL);
-    struct tm local_time;
-    localtime_r(&now, &local_time);
-
-    char date_part[16];
-    char time_part[16];
-    strftime(date_part, sizeof(date_part), "%Y%m%d", &local_time);
-    strftime(time_part, sizeof(time_part), "%H%M%S", &local_time);
-
-    snprintf(out, out_len, "%s-%s-%s.mp4", safe_name, date_part, time_part);
-    normalize_mp4_filename(out, out_len, out);
+    GDateTime* date = g_date_time_new_from_unix_local((gint64)(date_ms / 1000));
+    if (!date) {
+        LOG_WARN("%s: Invalid filename date\n", __func__);
+        return 0;
+    }
+    gchar* date_part = g_date_time_format(date, "%Y-%m-%d");
+    double days = fmax(1, ceil((last_ms - first_ms) / (24.0 * 3600 * 1000)));
+    int written = snprintf(out, out_len, "%s_%s_%.0f%s.mp4", safe_name, date_part,
+                           days, archive_style ? "days" : (days == 1 ? "-day" : "-days"));
+    g_free(date_part);
+    g_date_time_unref(date);
+    if (written <= 0 || (size_t)written >= out_len) {
+        LOG_WARN("%s: Download filename is too long\n", __func__);
+        return 0;
+    }
+    return 1;
 }
 
 /* Ranges are what makes <video> playback work: the browser aborts the progressive
@@ -1265,17 +1159,22 @@ int Recordings_Capture(cJSON* profile) {
     return result ? 0 : -1;
 }
 
-static int Recordings_Archive_Impl(const char *profileID) {
+static int Archive_Sealed(const cJSON* sealed) {
+    const char* archive_id = sealed->string;
+    const char* profileID = cJSON_GetStringValue(cJSON_GetObjectItem(sealed, "profileId"));
+    const char* key = cJSON_GetStringValue(cJSON_GetObjectItem(sealed, "mediaKey"));
+    const char* name = cJSON_GetStringValue(cJSON_GetObjectItem(sealed, "profileName"));
     char archivePath[PATH_MAX_LEN];
     char archiveFilename[PATH_MAX_LEN];
     char archiveFullPath[PATH_MAX_LEN];
-    char error[256];
+    char stagingPath[PATH_MAX_LEN];
+    char stagingMetadataPath[PATH_MAX_LEN + 6];
+    char error[256] = "";
 
     long long started_ms = monotonic_ms();
 
-    // Validate input
-    if (!profileID) {
-        LOG_WARN("Invalid profile ID\n");
+    if (!profileID || !key || !name || !archive_id || !g_uuid_string_is_valid(archive_id)) {
+        LOG_WARN("%s: Invalid sealed archive metadata\n", __func__);
         return -1;
     }
 
@@ -1286,70 +1185,140 @@ static int Recordings_Archive_Impl(const char *profileID) {
         return -1;
     }
 
-    // Runs on a background thread and ffmpeg below can take minutes, so both of
-    // these are private copies - the profile may be edited or deleted meanwhile.
-    cJSON *recordingMetadata = Recordings_Get_Metadata(profileID);
-    if (!recordingMetadata) {
-        LOG_WARN("No metadata found for profile: %s\n", profileID);
+    double first = cJSON_GetNumberValue(cJSON_GetObjectItem(sealed, "first"));
+    double last = cJSON_GetNumberValue(cJSON_GetObjectItem(sealed, "last"));
+    double cutoff = cJSON_GetNumberValue(cJSON_GetObjectItem(sealed, "cutoff"));
+    if (!build_download_filename(archiveFilename, sizeof(archiveFilename), name,
+                                 cutoff, first, last, 1)) {
         return -1;
     }
-
-    cJSON *profile = Timelapse_Get_Profile(profileID);
-    if (!profile) {
-        LOG_WARN("Profile not found for ID: %s\n", profileID);
-        cJSON_Delete(recordingMetadata);
-        return -1;
-    }
-
-    // Create archive filename
-    cJSON *nameItem = cJSON_GetObjectItem(profile, "name");
-    if (!nameItem || !nameItem->valuestring) {
-        LOG_WARN("%s: Profile missing 'name' field: %s\n", __func__, profileID);
-        cJSON_Delete(recordingMetadata);
-        cJSON_Delete(profile);
-        return -1;
-    }
-    char sanitizedProfileName[PATH_MAX_LEN];
-    strncpy(sanitizedProfileName, nameItem->valuestring, PATH_MAX_LEN - 1);
-    sanitizedProfileName[PATH_MAX_LEN - 1] = '\0';
-    replace_spaces_with_underscores(sanitizedProfileName);
-    cJSON_Delete(profile);
-
-    time_t now = time(NULL);
-    struct tm local_time;
-    struct tm *timeinfo = localtime_r(&now, &local_time);
-    if (!timeinfo) {
-        LOG_WARN("%s: Failed to resolve local archive time\n", __func__);
-        cJSON_Delete(recordingMetadata);
-        return -1;
-    }
-    snprintf(archiveFilename, sizeof(archiveFilename),
-             "%s_%04d_%02d_%02d_%02d%02d.mp4",
-             sanitizedProfileName,
-             timeinfo->tm_year + 1900, timeinfo->tm_mon + 1,
-             timeinfo->tm_mday, timeinfo->tm_hour, timeinfo->tm_min);
-
+    char stagingName[64];
+    snprintf(stagingName, sizeof(stagingName), ".archive-%s.mp4", archive_id);
     if (!storage_join(archiveFullPath, sizeof(archiveFullPath), archivePath, archiveFilename)) {
         LOG_WARN("%s: Archive filename is too long\n", __func__);
-        cJSON_Delete(recordingMetadata);
         return -1;
     }
+    if (!storage_join(stagingPath, sizeof(stagingPath), archivePath, stagingName)) {
+        LOG_WARN("%s: Archive staging path is too long\n", __func__);
+        return -1;
+    }
+    snprintf(stagingMetadataPath, sizeof(stagingMetadataPath), "%s.json", stagingPath);
 
-    cJSON *fpsItem = cJSON_GetObjectItem(recordingMetadata, "fps");
+    g_rec_mutex_lock(&archive_list_mutex);
+    if (!ArchiveList) load_archive_list();
+    for (cJSON* item = ArchiveList ? ArchiveList->child : NULL; item; item = item->next) {
+        const char* filename = cJSON_GetStringValue(cJSON_GetObjectItem(item, "filename"));
+        const char* published_id = cJSON_GetStringValue(cJSON_GetObjectItem(item, "archiveId"));
+        if (g_strcmp0(published_id, archive_id) != 0 &&
+            g_strcmp0(filename, archiveFilename) != 0) continue;
+        struct stat st;
+        double indexed_size = cJSON_GetNumberValue(cJSON_GetObjectItem(item, "size"));
+        if (g_strcmp0(published_id, archive_id) != 0) {
+            g_rec_mutex_unlock(&archive_list_mutex);
+            LOG_WARN("%s: Archive filename is already in use: %s\n", __func__, archiveFilename);
+            return -1;
+        }
+        if (!storage_name_is_safe(filename) ||
+            !storage_join(archiveFullPath, sizeof(archiveFullPath), archivePath, filename)) {
+            g_rec_mutex_unlock(&archive_list_mutex);
+            LOG_WARN("%s: Invalid published archive path\n", __func__);
+            return -1;
+        }
+        if (stat(archiveFullPath, &st) == 0 && st.st_size > 0 && st.st_size == indexed_size) {
+            int saved = save_archive_list();
+            g_rec_mutex_unlock(&archive_list_mutex);
+            if (saved == 1) {
+                if (unlink(stagingPath) != 0 && errno != ENOENT) {
+                    LOG_WARN("%s: Could not remove archive staging link: %s\n", __func__, strerror(errno));
+                }
+                if (unlink(stagingMetadataPath) != 0 && errno != ENOENT) {
+                    LOG_WARN("%s: Could not remove archive staging metadata: %s\n", __func__, strerror(errno));
+                }
+                media_exclusive_lock();
+                saved = recording_store_finish_archive(archive_id);
+                media_exclusive_unlock();
+            }
+            return saved == 1 ? 0 : -1;
+        }
+        g_rec_mutex_unlock(&archive_list_mutex);
+        LOG_WARN("%s: Indexed archive is missing or changed: %s\n", __func__, archiveFilename);
+        return -1;
+    }
+    g_rec_mutex_unlock(&archive_list_mutex);
+
+    struct stat existing;
+    int already_published = lstat(archiveFullPath, &existing) == 0;
+    if (already_published && !archive_file_is_staged(stagingPath, archiveFullPath)) {
+        LOG_WARN("%s: Archive filename is already in use: %s\n", __func__, archiveFilename);
+        return -1;
+    }
+    if (!already_published && errno != ENOENT) {
+        LOG_WARN("%s: Could not check archive filename: %s\n", __func__, strerror(errno));
+        return -1;
+    }
+    cJSON *fpsItem = cJSON_GetObjectItem(sealed, "fps");
     int fps = fpsItem ? fpsItem->valueint : 10;
     LOG("%s: profile=%s fps=%d output=%s\n", __func__, profileID, fps, archiveFullPath);
-    if (!media_generate_archive(profileID, fps, archiveFullPath)) {
+    cJSON *recordingMetadata = NULL;
+    if (already_published) {
+        gchar* json = NULL;
+        GError* read_error = NULL;
+        if (!g_file_get_contents(stagingMetadataPath, &json, NULL, &read_error)) {
+            LOG_WARN("%s: Could not recover archive metadata: %s\n", __func__, read_error->message);
+            g_error_free(read_error);
+            return -1;
+        }
+        recordingMetadata = cJSON_Parse(json);
+        g_free(json);
+        if (!cJSON_IsObject(recordingMetadata)) {
+            LOG_WARN("%s: Invalid archive staging metadata\n", __func__);
+            cJSON_Delete(recordingMetadata);
+            return -1;
+        }
+    }
+    if (!already_published && !media_generate_archive(key, fps, stagingPath, &recordingMetadata)) {
         LOG_WARN("%s: Failed to create archive MP4 profile=%s fps=%d output=%s err=%s\n",
                  __func__, profileID, fps, archiveFullPath, media_last_error());
-        unlink(archiveFullPath);
+        unlink(stagingPath);
         cJSON_Delete(recordingMetadata);
         return -1;
     }
+    if (!already_published) {
+        char* json = cJSON_PrintUnformatted(recordingMetadata);
+        GError* write_error = NULL;
+        int saved = json && g_file_set_contents_full(stagingMetadataPath, json, -1,
+                    G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0644, &write_error);
+        free(json);
+        if (!saved) {
+            LOG_WARN("%s: Could not save archive staging metadata: %s\n", __func__,
+                     write_error ? write_error->message : "serialization failed");
+            if (write_error) g_error_free(write_error);
+            cJSON_Delete(recordingMetadata);
+            return -1;
+        }
+        if (link(stagingPath, archiveFullPath) != 0) {
+            LOG_WARN("%s: Could not publish archive %s without overwriting: %s\n",
+                     __func__, archiveFilename, strerror(errno));
+            cJSON_Delete(recordingMetadata);
+            return -1;
+        }
+    }
+    fpsItem = cJSON_GetObjectItem(recordingMetadata, "fps");
 
     struct stat archiveStat;
     if (stat(archiveFullPath, &archiveStat) == -1) {
         LOG_WARN("%s: Failed to stat archive MP4 %s\n", __func__, archiveFullPath);
-        unlink(archiveFullPath);
+        cJSON_Delete(recordingMetadata);
+        return -1;
+    }
+    int archive_fd = open(archiveFullPath, O_RDONLY);
+    int archive_dir_fd = open(archivePath, O_RDONLY | O_DIRECTORY);
+    int archive_synced = archive_fd >= 0 && fsync(archive_fd) == 0 &&
+                         archive_dir_fd >= 0 && fsync(archive_dir_fd) == 0;
+    if (archive_fd >= 0) close(archive_fd);
+    if (archive_dir_fd >= 0) close(archive_dir_fd);
+    if (!archive_synced) {
+        LOG_WARN("%s: Failed to synchronize archive: %s\n", __func__, strerror(errno));
         cJSON_Delete(recordingMetadata);
         return -1;
     }
@@ -1360,14 +1329,17 @@ static int Recordings_Archive_Impl(const char *profileID) {
     cJSON *firstItem  = cJSON_GetObjectItem(recordingMetadata, "first");
     cJSON *lastItem   = cJSON_GetObjectItem(recordingMetadata, "last");
     if (!sizeItem || !imagesItem || !fpsItem || !firstItem || !lastItem) {
-        LOG_WARN("%s: Incomplete metadata for profile %s, removing archive\n", __func__, profileID);
-        unlink(archiveFullPath);
+        LOG_WARN("%s: Incomplete metadata for profile %s\n", __func__, profileID);
         cJSON_Delete(recordingMetadata);
         return -1;
     }
 
     // Create archive entry
     cJSON *recordingInfo = cJSON_CreateObject();
+    cJSON_AddStringToObject(recordingInfo, "archiveId", archive_id);
+    cJSON_AddStringToObject(recordingInfo, "profileName", name);
+    cJSON_AddNumberToObject(recordingInfo, "cutoff",
+                           cJSON_GetNumberValue(cJSON_GetObjectItem(sealed, "cutoff")));
     cJSON_AddStringToObject(recordingInfo, "id", profileID);
     cJSON_AddStringToObject(recordingInfo, "filename", archiveFilename);
     cJSON_AddNumberToObject(recordingInfo, "size",   archiveStat.st_size);
@@ -1384,43 +1356,38 @@ static int Recordings_Archive_Impl(const char *profileID) {
     if (!ArchiveList) {
         load_archive_list();
     }
-    cJSON_AddItemToArray(ArchiveList, recordingInfo);
-    save_archive_list();
+    int added = cJSON_AddItemToArray(ArchiveList, recordingInfo);
+    int index_saved = added ? save_archive_list() : 0;
+    if (!index_saved) {
+        cJSON_Delete(added ? cJSON_DetachItemViaPointer(ArchiveList, recordingInfo) : recordingInfo);
+    }
     g_rec_mutex_unlock(&archive_list_mutex);
+    if (index_saved != 1) {
+        LOG_WARN("%s: Archive index was not durably saved for profile=%s\n", __func__, profileID);
+        cJSON_Delete(recordingMetadata);
+        return -1;
+    }
+    if (unlink(stagingPath) != 0) {
+        LOG_WARN("%s: Could not remove archive staging link: %s\n", __func__, strerror(errno));
+    }
+    if (unlink(stagingMetadataPath) != 0) {
+        LOG_WARN("%s: Could not remove archive staging metadata: %s\n", __func__, strerror(errno));
+    }
+    media_exclusive_lock();
+    int finished = recording_store_finish_archive(archive_id);
+    media_exclusive_unlock();
+    if (!finished) LOG_WARN("%s: Published archive %s still needs cleanup\n", __func__, archive_id);
 
-    int archived_frames = imagesItem->valueint;
-    double archived_last = lastItem->valuedouble;
     cJSON_Delete(recordingMetadata);
 
     // Update profile archived timestamp. Goes through the store so the profile
     // tree is only ever touched under its lock - see the note in timelapse.c.
     Timelapse_Set_Profile_Number(profileID, "archived", ACAP_DEVICE_Timestamp());
 
-    // A capture can land while ffmpeg is building the archive. Only clear the exact
-    // generation represented by the metadata above; otherwise retain the live recording
-    // so frames captured during the encode are never deleted without being archived.
-    media_exclusive_lock();
-    int clear_result = recording_store_clear_if_unchanged(profileID, archived_frames, archived_last);
-    media_exclusive_unlock();
-    if (clear_result == 0) {
-        LOG("%s: retained live recording because captures arrived during archive profile=%s\n",
-            __func__, profileID);
-    } else if (clear_result < 0) {
-        LOG_WARN("%s: archive succeeded but live recording cleanup failed profile=%s\n",
-                 __func__, profileID);
-    }
-
     LOG("%s: success profile=%s file=%s size=%lld elapsed_ms=%lld\n",
         __func__, profileID, archiveFilename, (long long)archiveStat.st_size, monotonic_ms() - started_ms);
 	//pthread_mutex_unlock(&recordings_mutex);
     return 0;
-}
-
-int Recordings_Archive(const char *profileID) {
-    media_storage_transaction_lock();
-    int result = Recordings_Archive_Impl(profileID);
-    media_storage_transaction_unlock();
-    return result;
 }
 
 int Recordings_Delete_Archive(const char* filename) {
@@ -1434,6 +1401,16 @@ int Recordings_Delete_Archive(const char* filename) {
     // Load archive list if not loaded
     if (!ArchiveList) {
         load_archive_list();
+    }
+
+    for (cJSON* item = ArchiveList ? ArchiveList->child : NULL; item; item = item->next) {
+        const char* id = cJSON_GetStringValue(cJSON_GetObjectItem(item, "filename"));
+        const char* archive_id = cJSON_GetStringValue(cJSON_GetObjectItem(item, "archiveId"));
+        if (g_strcmp0(id, filename) == 0 && recording_store_archive_is_pending(archive_id)) {
+            LOG_WARN("%s: Archive cleanup is still pending for %s\n", __func__, filename);
+            g_rec_mutex_unlock(&archive_list_mutex);
+            return 0;
+        }
     }
 
     // Find and remove the entry in ArchiveList
@@ -1478,6 +1455,25 @@ int Recordings_Delete_Profile_Media(const char* profileId) {
 
     media_storage_transaction_lock();
     media_exclusive_lock();
+
+    cJSON* pending = recording_store_pending_snapshot();
+    if (!pending) {
+        media_exclusive_unlock();
+        media_storage_transaction_unlock();
+        media_job_release();
+        return 0;
+    }
+    for (cJSON* entry = pending->child; entry; entry = entry->next) {
+        const char* source_id = cJSON_GetStringValue(cJSON_GetObjectItem(entry, "profileId"));
+        if (g_strcmp0(source_id, profileId) == 0 && !recording_store_finish_archive(entry->string)) {
+            cJSON_Delete(pending);
+            media_exclusive_unlock();
+            media_storage_transaction_unlock();
+            media_job_release();
+            return 0;
+        }
+    }
+    cJSON_Delete(pending);
 
     g_rec_mutex_lock(&archive_list_mutex);
 
@@ -1559,7 +1555,8 @@ HTTP_Endpoint_Image(const ACAP_HTTP_Response response,
 
     // Read frame index
     char framepath[PATH_MAX_LEN];
-    if (!storage_frame_path(framepath, sizeof(framepath), profileId, (unsigned)index)) {
+    g_autofree char* key = recording_store_live_key(profileId);
+    if (!key || !storage_frame_path(framepath, sizeof(framepath), key, (unsigned)index)) {
         ACAP_HTTP_Respond_Error(response, 500, "Failed to build frame path");
         return;
     }
@@ -1634,7 +1631,8 @@ static void HTTP_Endpoint_Export(const ACAP_HTTP_Response response,
 	LOG_TRACE("%s: %s fps=%d\n", __func__, profileId, fps );
 
     char output_path[PATH_MAX_LEN];
-    if (!storage_export_path(output_path, sizeof(output_path), profileId, fps)) {
+    g_autofree char* key = recording_store_live_key(profileId);
+    if (!key || !storage_export_path(output_path, sizeof(output_path), key, fps)) {
         ACAP_HTTP_Respond_Error(response, 500, "Failed to build export path");
         return;
     }
@@ -1661,12 +1659,27 @@ static void HTTP_Endpoint_Export(const ACAP_HTTP_Response response,
             ACAP_HTTP_Respond_Error(response, status, media_last_error());
             return;
         }
+        g_clear_pointer(&key, g_free);
+        key = recording_store_live_key(profileId);
+        if (!key || !storage_export_path(output_path, sizeof(output_path), key, fps) ||
+            access(output_path, R_OK) != 0) {
+            ACAP_HTTP_Respond_Error(response, 409, "Recording changed during export; try again");
+            return;
+        }
     }
 
     LOG("%s: generated profile=%s fps=%d path=%s elapsed_ms=%lld\n", __func__, profileId, fps, output_path, monotonic_ms() - started_ms);
 
     char download_name[PATH_MAX_LEN];
-    build_timestamped_export_filename(download_name, sizeof(download_name), profile_name);
+    cJSON* metadata = recording_store_get_media_copy(key);
+    double first = cJSON_GetNumberValue(cJSON_GetObjectItem(metadata, "first"));
+    double last = cJSON_GetNumberValue(cJSON_GetObjectItem(metadata, "last"));
+    cJSON_Delete(metadata);
+    if (!build_download_filename(download_name, sizeof(download_name), profile_name,
+                                 ACAP_DEVICE_Timestamp(), first, last, 0)) {
+        ACAP_HTTP_Respond_Error(response, 500, "Failed to build recording download filename");
+        return;
+    }
     stream_file_response(response, request, output_path, "video/mp4", "attachment", download_name);
 }
 
@@ -1830,6 +1843,30 @@ HTTP_Endpoint_Recordings(const ACAP_HTTP_Response response,
     ACAP_HTTP_Respond_Error(response, 405, "Method not allowed");
 }
 
+static int archive_download_filename(char* out, size_t out_len, const char* filename,
+                                     const cJSON* metadata) {
+    if (g_strlcpy(out, filename, out_len) >= out_len) {
+        LOG_WARN("%s: Archive filename is too long\n", __func__);
+        return 0;
+    }
+    if (!metadata) return 1;
+
+    const char* name = cJSON_GetStringValue(cJSON_GetObjectItem(metadata, "profileName"));
+    cJSON* profile = NULL;
+    if (!name) {
+        const char* id = cJSON_GetStringValue(cJSON_GetObjectItem(metadata, "id"));
+        if (id) profile = Timelapse_Get_Profile(id);
+        name = cJSON_GetStringValue(cJSON_GetObjectItem(profile, "name"));
+    }
+    double first = cJSON_GetNumberValue(cJSON_GetObjectItem(metadata, "first"));
+    double last = cJSON_GetNumberValue(cJSON_GetObjectItem(metadata, "last"));
+    cJSON* cutoff = cJSON_GetObjectItem(metadata, "cutoff");
+    int ok = !name || cJSON_IsNumber(cutoff) ||
+             build_download_filename(out, out_len, name, last, first, last, 0);
+    cJSON_Delete(profile);
+    return ok;
+}
+
 // HTTP endpoint implementation for archive
 static void HTTP_Endpoint_Archive(const ACAP_HTTP_Response response,
                                   const ACAP_HTTP_Request request) {
@@ -1847,6 +1884,21 @@ static void HTTP_Endpoint_Archive(const ACAP_HTTP_Response response,
         if (!out) {
             ACAP_HTTP_Respond_Error(response, 500, "Failed to read archive list");
             return;
+        }
+        for (cJSON* entry = out->child; entry; entry = entry->next) {
+            const char* filename = cJSON_GetStringValue(cJSON_GetObjectItem(entry, "filename"));
+            char display_name[PATH_MAX_LEN];
+            if (!filename || !archive_download_filename(display_name, sizeof(display_name),
+                                                        filename, entry)) {
+                LOG_WARN("%s: Failed to build archive display filename\n", __func__);
+                continue;
+            }
+            cJSON_DeleteItemFromObject(entry, "displayName");
+            if (!cJSON_AddStringToObject(entry, "displayName", display_name)) {
+                cJSON_Delete(out);
+                ACAP_HTTP_Respond_Error(response, 500, "Failed to prepare archive list");
+                return;
+            }
         }
         ACAP_HTTP_Respond_JSON(response, out);
         cJSON_Delete(out);
@@ -1921,7 +1973,24 @@ static void HTTP_Endpoint_Download(const ACAP_HTTP_Response response, const ACAP
         return;
     }
 
-    stream_file_response(response, request, filepath, "video/mp4", inline_param && strcmp(inline_param, "1") == 0 ? "inline" : "attachment", filename);
+    char download_name[PATH_MAX_LEN];
+    g_rec_mutex_lock(&archive_list_mutex);
+    if (!ArchiveList) load_archive_list();
+    cJSON* metadata = NULL;
+    for (cJSON* entry = ArchiveList ? ArchiveList->child : NULL; entry; entry = entry->next) {
+        if (g_strcmp0(filename, cJSON_GetStringValue(cJSON_GetObjectItem(entry, "filename"))) == 0) {
+            metadata = cJSON_Duplicate(entry, 1);
+            break;
+        }
+    }
+    g_rec_mutex_unlock(&archive_list_mutex);
+    int ok = archive_download_filename(download_name, sizeof(download_name), filename, metadata);
+    cJSON_Delete(metadata);
+    if (!ok) {
+        ACAP_HTTP_Respond_Error(response, 500, "Failed to build archive download filename");
+        return;
+    }
+    stream_file_response(response, request, filepath, "video/mp4", inline_param && strcmp(inline_param, "1") == 0 ? "inline" : "attachment", download_name);
 }
 
 
@@ -1946,67 +2015,47 @@ Recordings_Reset() {
     g_rec_mutex_unlock(&archive_list_mutex);
 }
 
-static gboolean check_midnight(gpointer user_data) {
-
-    static bool did_trigger_today = false;
-
-    GDateTime *now = g_date_time_new_now_local();
-    int hour = g_date_time_get_hour(now);
-    int minute = g_date_time_get_minute(now);
-
-LOG_TRACE("Midnight check: %d:%d", hour, minute);
-
-    // If currently midnight [00:00]
-    if (hour != 0 || minute != 0) {
-        did_trigger_today = false;
-		g_date_time_unref(now);
-		return TRUE; // Keep the timeout running
-	}
-	LOG_TRACE("Midnight");
-    if (did_trigger_today) {
-		g_date_time_unref(now);
-		return TRUE; // Keep the timeout running
-	}
-
-	did_trigger_today = true;
-
-    LOG_TRACE("Archive duration check");
-    GPtrArray* due_profile_ids = g_ptr_array_new_with_free_func(g_free);
+static gboolean check_scheduled_archives(gpointer user_data) {
+    (void)user_data;
+    if (ACAP_Shutdown_Requested()) return G_SOURCE_REMOVE;
+    double now = ACAP_DEVICE_Timestamp();
     cJSON *recordings = Recordings_Get_List();
     for (cJSON *recording = recordings->child; recording; recording = recording->next) {
-        if (ACAP_Shutdown_Requested() || media_job_is_active()) {
-            break;
+        cJSON* profile = Timelapse_Get_Profile(recording->string);
+        if (profile && recording_store_seal(profile, now, 0, NULL) < 0) {
+            LOG_WARN("%s: could not seal profile %s; will retry\n", __func__, recording->string);
         }
-        if (recording_due_for_archive(recording->string, recording, now)) {
-            g_ptr_array_add(due_profile_ids, g_strdup(recording->string));
-        }
+        cJSON_Delete(profile);
     }
     cJSON_Delete(recordings);
-    if (due_profile_ids->len > 0) {
-        // Archiving runs ffmpeg and can take minutes for a busy profile; doing this inline
-        // here would stall every timer/event capture trigger on this thread (the GLib main
-        // context) for the duration, same reasoning as the other Refresh/Archive/Preview jobs
-        // already backgrounded elsewhere in this file.
-        ACAP_Background_Job_Begin();
-        // Before the thread exists, not inside it: the sweep tick and this run are both on the
-        // clock, and a tick that fires in between would take the encoder out from under it.
-        g_atomic_int_set(&midnight_archive_active, 1);
-        GThread* thread = g_thread_new("midnight-archive", Midnight_Archive_Thread, due_profile_ids);
-        if (!thread) {
-            LOG_WARN("%s: failed to start midnight archive thread\n", __func__);
-            g_atomic_int_set(&midnight_archive_active, 0);
-            ACAP_Background_Job_End();
-            g_ptr_array_free(due_profile_ids, TRUE);
-        } else {
-            g_thread_unref(thread);
+
+    GDateTime* local_now = g_date_time_new_now_local();
+    static int retention_date;
+    if (local_now) {
+        int date = g_date_time_get_year(local_now) * 1000 + g_date_time_get_day_of_year(local_now);
+        g_date_time_unref(local_now);
+        if (date != retention_date) {
+            Retention_Cleanup();
+            retention_date = date;
         }
-    } else {
-        g_ptr_array_free(due_profile_ids, TRUE);
     }
-	Retention_Cleanup();
-    g_date_time_unref(now);
-	LOG_TRACE("%s: Exit",__func__);
-    return TRUE; // Keep the timeout running
+    if (!media_job_try_admit()) return G_SOURCE_CONTINUE;
+    cJSON* pending = recording_store_pending_snapshot();
+    if (pending && pending->child) {
+        ACAP_Background_Job_Begin();
+        GError* error = NULL;
+        GThread* thread = g_thread_try_new("pending-archives", Pending_Archive_Thread, pending, &error);
+        if (thread) {
+            g_thread_unref(thread);
+            return G_SOURCE_CONTINUE;
+        }
+        LOG_WARN("%s: failed to start archive worker: %s\n", __func__, error->message);
+        g_error_free(error);
+        ACAP_Background_Job_End();
+    }
+    cJSON_Delete(pending);
+    media_job_release();
+    return G_SOURCE_CONTINUE;
 }
 
 // This is what actually bounds raw-JPEG disk usage during long unattended stretches: without it,
@@ -2054,25 +2103,9 @@ static gpointer process_chunks_thread(gpointer user_data) {
 // this must not run on the main loop thread, or it blocks capture handling for every profile
 // for however long that encode takes. Runs on its own GThread instead, same reasoning as the
 // Refresh/Archive background jobs above.
-// True through the minutes around midnight. The archive run is started from a once-a-minute
-// timer, so there is a window where it is due but not yet marked active; a sweep starting in
-// that window would hold the encoder while the night's archives are being attempted. The sweep
-// loses nothing by sitting out ten minutes - its batch is deferrable by definition and the next
-// tick continues from exactly where this one would have.
-static int inside_midnight_archive_window(void) {
-    GDateTime* now = g_date_time_new_now_local();
-    if (!now) {
-        return 0;
-    }
-    int hour = g_date_time_get_hour(now);
-    int minute = g_date_time_get_minute(now);
-    g_date_time_unref(now);
-    return hour == 0 && minute < 10;
-}
-
 static gboolean process_chunks_hourly(gpointer user_data) {
     (void)user_data;
-    if (media_job_is_active() || g_atomic_int_get(&midnight_archive_active) || inside_midnight_archive_window()) {
+    if (media_job_is_active()) {
         LOG("%s: archive run in progress, skipping this sweep\n", __func__);
         return TRUE;
     }
@@ -2099,8 +2132,8 @@ Recordings_Init(void) {
 	recording_store_init();
 	load_archive_list();
 
-    // Schedule retention check at midnight
-	g_timeout_add_seconds(60, check_midnight, NULL);
+    check_scheduled_archives(NULL);
+    g_timeout_add_seconds(60, check_scheduled_archives, NULL);
     g_timeout_add_seconds(3600, process_chunks_hourly, NULL);
 
 

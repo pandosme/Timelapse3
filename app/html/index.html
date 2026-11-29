@@ -963,7 +963,7 @@ function renderRecordings() {
         const typeCell = $('<td>').append($('<span class="tl-badge warm">').text('Archive'));
         const nameCell = $('<td>').append(
             $('<div class="tl-name-cell">').append(
-                $('<span class="tl-name-primary">').text(filename),
+                $('<span class="tl-name-primary">').text(archive.displayName || filename),
                 $('<span class="tl-name-secondary">').text('MP4 archive')
             )
         );

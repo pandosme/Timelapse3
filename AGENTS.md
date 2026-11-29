@@ -106,13 +106,12 @@ inline `<script>` block. Edit it directly; there's no bundler/transpiler in fron
    `EXPORT_GOP_FRAMES` so a batch boundary lands roughly where a periodic keyframe would anyway;
    this is what bounds SD card usage during long unattended stretches without fragmenting the GOP
    structure the way a small/eager threshold would.
-4. **Archive**: a full, single-pass encode of everything captured so far, written to a
-   timestamped file in the archive directory; on success the live recording's raw media is
-   cleared (`Recordings_Clear`). Unlike export, archive always fully re-encodes (no cache-hit
-   short-circuit) — see `cache_is_valid()` in `media.c`, which explicitly forces `MEDIA_ARCHIVE`
-   to always regenerate. Inside `generate_mp4()`, archive has its own prefix-merge fallback
-   (prepend the export cache when earlier raw frames have already been purged by export
-   processing) - this is the common case for a long-running recording, not an edge case.
+4. **Archive**: at the local calendar cutoff (or on Archive now), `recording_store_seal()`
+   atomically queues the old generation and assigns a new media key to the live profile.
+   Encoders already using the old key can finish; new captures write to the new key. The
+   worker retries sealed recordings after failures or restarts, and only purges a sealed
+   directory after the verified MP4 and its index entry have been saved. If earlier JPEGs
+   were already purged, the archive reuses the matching incremental export prefix.
 5. **Play** uses a completely separate, disposable preview (`media_generate_preview()`, despite the
    name it no longer aliases export, and it does not go through `generate_mp4()` at all) — export
    cache (or the previous preview, whichever covers more) plus a fast/cheap encode of whatever's
@@ -177,7 +176,7 @@ or exiting. There is deliberately no internal-flash fallback.
 <Axstorage SD Disk path>/{root/,}timelapse2/      (existing layout retained without migration)
   profiles.json                                 timelapse profile definitions
   recordings.json                               recording_store state (frame counts, byte totals, fps, ...)
-  profiles/<profileId>/
+  profiles/<mediaKey>/                        profile ID for legacy media, generation key after rollover
     frames/NNNNNNNN.jpg                         raw captured frames (purged as they're encoded)
     cache/export_<fps>fps.mp4                   the live/preview export video (fps is in the filename!)
     cache/export_<fps>fps.mp4.json              metadata sidecar: frames/fps/last/sizeBytes/width/height
@@ -187,8 +186,22 @@ or exiting. There is deliberately no internal-flash fallback.
                                                   never purges frames, never touches export's state
     cache/preview_<fps>fps.mp4.frames           sidecar: how many frames this preview covers - a
                                                   cache-hit shortcut only, not correctness-critical
-  archive/<name>_<timestamp>.mp4                finalized archive videos
+  archive/<Name>_<YYYY-MM-DD>_<N>days.mp4       new finalized archives; legacy names are retained
 ```
+
+`recordings.c` uses
+`build_download_filename()` for live exports as `Name_YYYY-MM-DD_1-day.mp4` (or `7-days`)
+and new archives as `Name_YYYY-MM-DD_1days.mp4` (or `7days`). Archives use the local
+cutoff date; live exports use the download date. Duration is the first-to-last captured
+time span rounded up to whole 24-hour days, with a minimum of one. Archive entries with a
+saved cutoff download under their stored filename. Older entries without a cutoff use the
+saved or current profile name and last-capture date when available; otherwise their original
+filename is retained. New archives use the same readable filename in storage and the
+archive list. Stable archive IDs remain in metadata. Encoding uses hidden
+`.archive-<archiveId>.mp4` staging files with JSON sidecars; publication links the staged MP4
+to its readable name without overwriting another file. The staging hard link identifies an
+unindexed published archive after a crash. Remove staging files only after durable indexing.
+Find already-indexed retries by archive ID, including archives with legacy UUID filenames.
 
 ## Non-obvious things worth knowing before you touch `media.c` / `recordings.c`
 
@@ -252,10 +265,9 @@ or exiting. There is deliberately no internal-flash fallback.
   between captures, or genuinely unrelated scenes when captures are hours/days apart). That
   produces short, irregular GOPs regardless of the fixed `-g`/`-keyint_min` you set. Don't drop it
   without addressing GOP irregularity another way.
-- **`recording_store`'s `frames`/`images`/`size`/`sizeBytes` are lifetime, monotonically-increasing
-  counters.** They never decrease, even though the underlying raw JPEG files get deleted once
-  folded into the export video. Don't treat them as "what's currently on disk" — they answer "how
-  much has ever been captured for this profile."
+- **`recording_store`'s `frames`/`images`/`size`/`sizeBytes` count captures within a generation.**
+  They do not decrease when the underlying raw JPEG files are folded into the export video
+  and deleted. A new live generation starts with fresh counters.
 - **Export files are keyed by fps in their filename** (`export_10fps.mp4` vs `export_60fps.mp4`).
   If you resolve fps from two different sources for the same profile (e.g. the live profile
   config vs. `recording_store`'s cached copy from the last capture), and they've drifted apart,

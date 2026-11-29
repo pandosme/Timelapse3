@@ -1,5 +1,10 @@
-/deploy.sh
+/deploy.py
+/install.sh
+*.env
+build-asan.sh
 /build/
-/asan-build/
 *.eap
 /code-analysis.md
+asan-build/
+tools/
+

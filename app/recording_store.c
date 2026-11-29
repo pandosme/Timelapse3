@@ -3,11 +3,13 @@
 #include <string.h>
 #include <syslog.h>
 
-#include "ACAP.h"
+#include <glib.h>
 #include "capture.h"
 #include "recording_store.h"
 #include "storage.h"
 
+#define PENDING_ARCHIVES "~pendingArchives"
+#define LIVE_KEY "mediaKey"
 #define LOG(fmt, args...) { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
 #define LOG_WARN(fmt, args...) { syslog(LOG_WARNING, fmt, ## args); printf(fmt, ## args); }
 
@@ -31,28 +33,24 @@ static cJSON* load_state(void) {
         return cJSON_CreateObject();
     }
 
-    FILE* file = fopen(path, "r");
-    if (!file) {
+    gchar* json = NULL;
+    GError* error = NULL;
+    if (!g_file_get_contents(path, &json, NULL, &error)) {
+        if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            LOG_WARN("%s: %s\n", __func__, error->message);
+        }
+        g_error_free(error);
         return cJSON_CreateObject();
     }
-
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    char* json = malloc(size + 1);
-    if (!json) {
-        fclose(file);
-        return cJSON_CreateObject();
-    }
-
-    fread(json, 1, size, file);
-    json[size] = '\0';
-    fclose(file);
 
     cJSON* state = cJSON_Parse(json);
-    free(json);
-    return state ? state : cJSON_CreateObject();
+    g_free(json);
+    if (!cJSON_IsObject(state)) {
+        LOG_WARN("%s: Invalid recording state in %s\n", __func__, path);
+        cJSON_Delete(state);
+        return cJSON_CreateObject();
+    }
+    return state;
 }
 
 static int save_state(void) {
@@ -73,16 +71,16 @@ static int save_state(void) {
         return 0;
     }
 
-    FILE* file = fopen(path, "w");
-    if (!file) {
-        free(json);
-        return 0;
+    GError* write_error = NULL;
+    int saved = g_file_set_contents_full(path, json, -1,
+                                        G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
+                                        0644, &write_error);
+    if (!saved) {
+        LOG_WARN("%s: %s\n", __func__, write_error->message);
+        g_error_free(write_error);
     }
-
-    size_t written = fwrite(json, strlen(json), 1, file);
-    fclose(file);
     free(json);
-    return written == 1;
+    return saved;
 }
 
 static int ensure_profile_frame_dirs(const char* profile_id) {
@@ -130,6 +128,15 @@ static cJSON* recording_state_locked(void) {
 cJSON* recording_store_snapshot(void) {
     g_rec_mutex_lock(&recording_mutex);
     cJSON* copy = cJSON_Duplicate(recording_state_locked(), 1);
+    cJSON_DeleteItemFromObjectCaseSensitive(copy, PENDING_ARCHIVES);
+    for (cJSON* item = copy ? copy->child : NULL, *next; item; item = next) {
+        next = item->next;
+        if (cJSON_GetObjectItem(item, "frames") == NULL) {
+            cJSON_Delete(cJSON_DetachItemViaPointer(copy, item));
+        } else {
+            cJSON_DeleteItemFromObjectCaseSensitive(item, LIVE_KEY);
+        }
+    }
     g_rec_mutex_unlock(&recording_mutex);
     return copy ? copy : cJSON_CreateObject();
 }
@@ -140,9 +147,152 @@ cJSON* recording_store_get_copy(const char* profile_id) {
     }
     g_rec_mutex_lock(&recording_mutex);
     cJSON* recording = cJSON_GetObjectItem(recording_state_locked(), profile_id);
-    cJSON* copy = recording ? cJSON_Duplicate(recording, 1) : NULL;
+    cJSON* copy = cJSON_GetObjectItem(recording, "frames") ? cJSON_Duplicate(recording, 1) : NULL;
+    cJSON_DeleteItemFromObjectCaseSensitive(copy, LIVE_KEY);
     g_rec_mutex_unlock(&recording_mutex);
     return copy;
+}
+
+static const char* media_key(const cJSON* entry, const char* fallback) {
+    const char* key = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry, LIVE_KEY));
+    return key ? key : fallback;
+}
+
+char* recording_store_live_key(const char* profile_id) {
+    if (!storage_name_is_safe(profile_id) || profile_id[0] == '~') {
+        return NULL;
+    }
+    g_rec_mutex_lock(&recording_mutex);
+    char* key = g_strdup(media_key(cJSON_GetObjectItem(recording_state_locked(), profile_id), profile_id));
+    g_rec_mutex_unlock(&recording_mutex);
+    return key;
+}
+
+cJSON* recording_store_get_media_copy(const char* key) {
+    if (!key) return NULL;
+    g_rec_mutex_lock(&recording_mutex);
+    cJSON* state = recording_state_locked();
+    cJSON* entry = NULL;
+    for (cJSON* item = state->child; item; item = item->next) {
+        if (strcmp(item->string, PENDING_ARCHIVES) != 0 &&
+            strcmp(media_key(item, item->string), key) == 0) {
+            entry = item;
+            break;
+        }
+    }
+    if (!entry) {
+        cJSON* pending = cJSON_GetObjectItemCaseSensitive(state, PENDING_ARCHIVES);
+        for (cJSON* item = pending ? pending->child : NULL; item; item = item->next) {
+            if (strcmp(media_key(item, ""), key) == 0) {
+                entry = item;
+                break;
+            }
+        }
+    }
+    cJSON* copy = entry ? cJSON_Duplicate(entry, 1) : NULL;
+    g_rec_mutex_unlock(&recording_mutex);
+    return copy;
+}
+
+cJSON* recording_store_pending_snapshot(void) {
+    g_rec_mutex_lock(&recording_mutex);
+    cJSON* queue = cJSON_GetObjectItemCaseSensitive(recording_state_locked(), PENDING_ARCHIVES);
+    cJSON* copy = queue ? cJSON_Duplicate(queue, 1) : cJSON_CreateObject();
+    g_rec_mutex_unlock(&recording_mutex);
+    return copy;
+}
+
+int recording_store_archive_is_pending(const char* archive_id) {
+    if (!archive_id) return 0;
+    g_rec_mutex_lock(&recording_mutex);
+    cJSON* queue = cJSON_GetObjectItemCaseSensitive(recording_state_locked(), PENDING_ARCHIVES);
+    int pending = cJSON_HasObjectItem(queue, archive_id);
+    g_rec_mutex_unlock(&recording_mutex);
+    return pending;
+}
+
+static double archive_cutoff(const cJSON* profile, double now_ms) {
+    const char* schedule = cJSON_GetStringValue(cJSON_GetObjectItem(profile, "archiveSchedule"));
+    if (g_strcmp0(schedule, "none") == 0) return 0;
+
+    GDateTime* now = g_date_time_new_from_unix_local((gint64)(now_ms / 1000));
+    if (!now) return 0;
+    int days = 0;
+    if (g_strcmp0(schedule, "weekly") == 0) {
+        days = g_date_time_get_day_of_week(now) - 1;
+    } else if (g_strcmp0(schedule, "daily") != 0) {
+        days = g_date_time_get_day_of_month(now) - 1;
+    }
+    GDateTime* date = g_date_time_add_days(now, -days);
+    GDateTime* boundary = date ? g_date_time_new_local(g_date_time_get_year(date),
+        g_date_time_get_month(date), g_date_time_get_day_of_month(date), 0, 0, 0) : NULL;
+    double cutoff = boundary ? g_date_time_to_unix(boundary) * 1000.0 : 0;
+    if (boundary) g_date_time_unref(boundary);
+    if (date) g_date_time_unref(date);
+    g_date_time_unref(now);
+    return cutoff;
+}
+
+int recording_store_seal(cJSON* profile, double now_ms, int manual, char** archive_id) {
+    if (archive_id) *archive_id = NULL;
+    const char* id = cJSON_GetStringValue(cJSON_GetObjectItem(profile, "id"));
+    if (!storage_name_is_safe(id) || id[0] == '~') return -1;
+    double cutoff = manual ? now_ms : archive_cutoff(profile, now_ms);
+    if (cutoff <= 0 || cutoff > now_ms) return 0;
+
+    g_rec_mutex_lock(&recording_mutex);
+    cJSON* state = recording_state_locked();
+    cJSON* entry = cJSON_GetObjectItem(state, id);
+    cJSON* first = cJSON_GetObjectItem(entry, "first");
+    cJSON* frames = cJSON_GetObjectItem(entry, "frames");
+    if (!frames || frames->valueint < 1 || !first || (!manual && first->valuedouble >= cutoff)) {
+        g_rec_mutex_unlock(&recording_mutex);
+        return 0;
+    }
+
+    /* One durable state update switches writers and queues the old directory.
+       Encoders already using that directory can finish without a rename. */
+    cJSON* updated = cJSON_Duplicate(state, 1);
+    cJSON* sealed = cJSON_Duplicate(entry, 1);
+    cJSON* live = cJSON_CreateObject();
+    char* uuid = g_uuid_string_random();
+    char* new_key = g_strconcat("~generation-", uuid, NULL);
+    const char* name = cJSON_GetStringValue(cJSON_GetObjectItem(profile, "name"));
+    cJSON* pending = cJSON_GetObjectItemCaseSensitive(updated, PENDING_ARCHIVES);
+    if (!pending && updated) pending = cJSON_AddObjectToObject(updated, PENDING_ARCHIVES);
+    cJSON_DeleteItemFromObjectCaseSensitive(sealed, LIVE_KEY);
+    int ok = pending && sealed && live &&
+             cJSON_AddStringToObject(sealed, LIVE_KEY, media_key(entry, id)) &&
+             cJSON_AddStringToObject(sealed, "profileId", id) &&
+             cJSON_AddStringToObject(sealed, "profileName", name ? name : id) &&
+             cJSON_AddNumberToObject(sealed, "cutoff", cutoff) &&
+             cJSON_AddStringToObject(live, LIVE_KEY, new_key);
+    if (ok && cJSON_AddItemToObject(pending, uuid, sealed)) {
+        sealed = NULL;
+        if (cJSON_ReplaceItemInObjectCaseSensitive(updated, entry->string, live)) {
+            live = NULL;
+            recording_state = updated;
+            ok = save_state();
+            if (ok) {
+                cJSON_Delete(state);
+                updated = NULL;
+                if (archive_id) *archive_id = g_strdup(uuid);
+            } else {
+                recording_state = state;
+            }
+        } else {
+            ok = 0;
+        }
+    } else {
+        ok = 0;
+    }
+    cJSON_Delete(sealed);
+    cJSON_Delete(live);
+    cJSON_Delete(updated);
+    g_free(new_key);
+    g_free(uuid);
+    g_rec_mutex_unlock(&recording_mutex);
+    return ok ? 1 : -1;
 }
 
 int recording_store_capture_profile(cJSON* profile) {
@@ -151,17 +301,12 @@ int recording_store_capture_profile(cJSON* profile) {
     }
 
     const char* profile_id = cJSON_GetStringValue(cJSON_GetObjectItem(profile, "id"));
-    if (!profile_id) {
+    if (!storage_name_is_safe(profile_id) || profile_id[0] == '~') {
         LOG_WARN("%s: Profile is missing id\n", __func__);
         return 0;
     }
 
     g_rec_mutex_lock(&recording_mutex);
-
-    if (!ensure_profile_frame_dirs(profile_id)) {
-        g_rec_mutex_unlock(&recording_mutex);
-        return 0;
-    }
 
     JpegFrame frame;
     if (!capture_snapshot(profile, &frame)) {
@@ -169,11 +314,25 @@ int recording_store_capture_profile(cJSON* profile) {
         return 0;
     }
 
+    if (recording_store_seal(profile, frame.timestamp_ms, 0, NULL) < 0) {
+        LOG_WARN("%s: Cannot persist archive rollover for %s\n", __func__, profile_id);
+        capture_frame_free(&frame);
+        g_rec_mutex_unlock(&recording_mutex);
+        return 0;
+    }
     cJSON* state = recording_state_locked();
     cJSON* recording = cJSON_GetObjectItem(state, profile_id);
+    const char* key = media_key(recording, profile_id);
+    if (!ensure_profile_frame_dirs(key)) {
+        capture_frame_free(&frame);
+        g_rec_mutex_unlock(&recording_mutex);
+        return 0;
+    }
     if (!recording) {
         recording = cJSON_CreateObject();
         cJSON_AddItemToObject(state, profile_id, recording);
+    }
+    if (!cJSON_GetObjectItem(recording, "frames")) {
         set_number(recording, "first", frame.timestamp_ms);
         set_number(recording, "frames", 0);
         set_number(recording, "images", 0);
@@ -187,7 +346,7 @@ int recording_store_capture_profile(cJSON* profile) {
         (unsigned)(cJSON_GetObjectItem(recording, "frames") ? cJSON_GetObjectItem(recording, "frames")->valueint + 1 : 1);
 
     char frame_path[1024];
-    if (!storage_frame_path(frame_path, sizeof(frame_path), profile_id, next_frame)) {
+    if (!storage_frame_path(frame_path, sizeof(frame_path), key, next_frame)) {
         LOG_WARN("%s: Failed to build frame path for %s\n", __func__, profile_id);
         capture_frame_free(&frame);
         g_rec_mutex_unlock(&recording_mutex);
@@ -203,8 +362,8 @@ int recording_store_capture_profile(cJSON* profile) {
     }
 
     size_t written = fwrite(frame.data, 1, frame.size, file);
-    fclose(file);
-    if (written != frame.size) {
+    int closed = fclose(file);
+    if (written != frame.size || closed != 0) {
         LOG_WARN("%s: Failed to write complete frame %s\n", __func__, frame_path);
         capture_frame_free(&frame);
         g_rec_mutex_unlock(&recording_mutex);
@@ -241,7 +400,8 @@ int recording_store_clear(const char* profile_id) {
     g_rec_mutex_lock(&recording_mutex);
 
     char profile_dir[1024];
-    if (storage_profile_dir(profile_dir, sizeof(profile_dir), profile_id)) {
+    cJSON* entry = cJSON_GetObjectItem(recording_state_locked(), profile_id);
+    if (storage_profile_dir(profile_dir, sizeof(profile_dir), media_key(entry, profile_id))) {
         if (!storage_remove_tree(profile_dir)) {
             LOG_WARN("%s: Failed to purge profile directory %s\n", __func__, profile_dir);
             g_rec_mutex_unlock(&recording_mutex);
@@ -249,38 +409,39 @@ int recording_store_clear(const char* profile_id) {
         }
     }
 
-    cJSON_DeleteItemFromObject(recording_state_locked(), profile_id);
+    /* The legacy directory may still belong to an unpublished archive. */
+    cJSON* key = cJSON_DetachItemFromObjectCaseSensitive(entry, LIVE_KEY);
+    if (key) {
+        while (entry->child) cJSON_Delete(cJSON_DetachItemViaPointer(entry, entry->child));
+        cJSON_AddItemToObject(entry, LIVE_KEY, key);
+    } else {
+        cJSON_DeleteItemFromObject(recording_state_locked(), profile_id);
+    }
     int saved = save_state();
     g_rec_mutex_unlock(&recording_mutex);
     return saved;
 }
 
-int recording_store_clear_if_unchanged(const char* profile_id, int expected_frames, double expected_last) {
-    if (!profile_id) {
-        return -1;
-    }
-
+int recording_store_finish_archive(const char* archive_id) {
     g_rec_mutex_lock(&recording_mutex);
-    cJSON* recording = cJSON_GetObjectItem(recording_state_locked(), profile_id);
-    cJSON* frames = recording ? cJSON_GetObjectItem(recording, "frames") : NULL;
-    cJSON* last = recording ? cJSON_GetObjectItem(recording, "last") : NULL;
-    if (!frames || !last || frames->valueint != expected_frames || last->valuedouble != expected_last) {
-        g_rec_mutex_unlock(&recording_mutex);
+    cJSON* pending = cJSON_GetObjectItemCaseSensitive(recording_state_locked(), PENDING_ARCHIVES);
+    cJSON* entry = cJSON_GetObjectItemCaseSensitive(pending, archive_id);
+    char profile_dir[1024];
+    int ok = entry && storage_profile_dir(profile_dir, sizeof(profile_dir), media_key(entry, NULL));
+    g_rec_mutex_unlock(&recording_mutex);
+    if (!ok || !storage_remove_tree(profile_dir)) {
+        LOG_WARN("%s: Could not remove sealed media for %s\n", __func__, archive_id);
         return 0;
     }
 
-    char profile_dir[1024];
-    if (storage_profile_dir(profile_dir, sizeof(profile_dir), profile_id) &&
-        !storage_remove_tree(profile_dir)) {
-        LOG_WARN("%s: Failed to purge profile directory %s\n", __func__, profile_dir);
-        g_rec_mutex_unlock(&recording_mutex);
-        return -1;
-    }
-
-    cJSON_DeleteItemFromObject(recording_state_locked(), profile_id);
-    int saved = save_state();
+    g_rec_mutex_lock(&recording_mutex);
+    pending = cJSON_GetObjectItemCaseSensitive(recording_state_locked(), PENDING_ARCHIVES);
+    entry = cJSON_DetachItemFromObjectCaseSensitive(pending, archive_id);
+    ok = save_state();
+    if (ok) cJSON_Delete(entry);
+    else cJSON_AddItemToObject(pending, archive_id, entry);
     g_rec_mutex_unlock(&recording_mutex);
-    return saved ? 1 : -1;
+    return ok;
 }
 
 int recording_store_reset(void) {

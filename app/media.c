@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <glib.h>
+#include <limits.h>
 #include <signal.h>
 #include <poll.h>
 #include <stdio.h>
@@ -895,10 +896,11 @@ static cJSON* read_json_file(const char* path) {
     return root;
 }
 
-static int get_recording_snapshot(const char* profile_id, int fps, RecordingSnapshot* snapshot) {
+static int get_recording_snapshot(const char* profile_id, int fps, RecordingSnapshot* snapshot,
+                                  cJSON** recording_metadata) {
     /* A copy: this runs on the media worker threads while capture keeps mutating
        the live recording tree on the GLib main thread. */
-    cJSON* recording = recording_store_get_copy(profile_id);
+    cJSON* recording = recording_store_get_media_copy(profile_id);
     cJSON* frames = recording ? cJSON_GetObjectItem(recording, "frames") : NULL;
     if (!frames || frames->valueint < 1) {
         set_last_error("Recording has no frames for %s", profile_id);
@@ -918,7 +920,11 @@ static int get_recording_snapshot(const char* profile_id, int fps, RecordingSnap
     snapshot->height = height ? height->valueint : 0;
     snapshot->last = last ? (long long)last->valuedouble : 0;
     snapshot->size_bytes = size ? (long long)size->valuedouble : 0;
-    cJSON_Delete(recording);
+    if (recording_metadata) {
+        *recording_metadata = recording;
+    } else {
+        cJSON_Delete(recording);
+    }
     return 1;
 }
 
@@ -1237,7 +1243,103 @@ static int remux_copy_video(const char* input_path, const char* output_path) {
     return 1;
 }
 
-static int generate_mp4(const char* profile_id, int fps, const char* output_path, MediaKind kind, int force, int report_status) {
+static int archive_source(const char* profile_id, int* fps, int total_frames,
+                          char* export_path, size_t export_path_len, int* start, int* count) {
+    char first_path[1024];
+    if (!storage_frame_path(first_path, sizeof(first_path), profile_id, 1)) {
+        set_last_error("Failed to build frame path for %s", profile_id);
+        return 0;
+    }
+
+    int prefix_frames = 0;
+    export_path[0] = '\0';
+    if (access(first_path, R_OK) != 0) {
+        char state_path[1200];
+        /* An FPS change can finish just after the recording was sealed. */
+        int preferred = *fps;
+        for (int offset = 0; offset < 60; offset++) {
+            int candidate = (preferred - 1 + offset) % 60 + 1;
+            if (!storage_export_path(export_path, export_path_len, profile_id, candidate) ||
+                !file_exists_nonempty(export_path) ||
+                !build_incremental_state_path(state_path, sizeof(state_path), export_path)) continue;
+            cJSON* state = read_json_file(state_path);
+            const char* state_id = cJSON_GetStringValue(cJSON_GetObjectItem(state, "profileId"));
+            const char* state_kind = cJSON_GetStringValue(cJSON_GetObjectItem(state, "kind"));
+            cJSON* finalized = cJSON_GetObjectItem(state, "finalizedFrames");
+            if (g_strcmp0(state_id, profile_id) == 0 && g_strcmp0(state_kind, "export") == 0 &&
+                metadata_number_matches(state, "fps", candidate) && cJSON_IsNumber(finalized) &&
+                finalized->valueint > 0 && finalized->valueint <= total_frames) {
+                prefix_frames = finalized->valueint;
+                *fps = candidate;
+            }
+            cJSON_Delete(state);
+            if (prefix_frames) break;
+        }
+        if (!prefix_frames) {
+            set_last_error("Archive export prefix state is invalid for %s", profile_id);
+            return 0;
+        }
+    }
+
+    for (int i = prefix_frames + 1; i <= total_frames; i++) {
+        char frame_path[1024];
+        if (!storage_frame_path(frame_path, sizeof(frame_path), profile_id, (unsigned)i) ||
+            access(frame_path, R_OK) != 0) {
+            set_last_error("Archive frame sequence is incomplete for %s", profile_id);
+            return 0;
+        }
+    }
+    *start = prefix_frames + 1;
+    *count = total_frames - prefix_frames;
+    return 1;
+}
+
+static int validate_archive_video(const char* profile_id, const char* path, int expected_frames) {
+    char* argv[] = {
+        (char*)resolve_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-xerror", "-nostats", "-stats_period", "3600", "-threads", "1", "-i", (char*)path,
+        "-map", "0:v:0", "-vf", "scale=16:16", "-c:v", "libx264",
+        "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "1",
+        "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+        "-progress", "pipe:2", "-f", "null", "-", NULL
+    };
+    GError* error = NULL;
+    FfmpegRun run;
+    gboolean spawned = run_ffmpeg_guarded(argv, encode_memory_budget_mb(), "archive verification",
+                                          &run, &error);
+    int frames = -1;
+    int finished = 0;
+    if (spawned && ffmpeg_run_succeeded(&run) && run.stderr_text) {
+        gchar** lines = g_strsplit(run.stderr_text, "\n", -1);
+        for (gchar** line = lines; *line; line++) {
+            if (g_str_has_prefix(*line, "frame=")) {
+                char* end = NULL;
+                long value = strtol(*line + 6, &end, 10);
+                if (end != *line + 6 && (*end == '\0' || *end == '\r') &&
+                    value >= 0 && value <= INT_MAX) {
+                    frames = (int)value;
+                }
+            } else if (strcmp(*line, "progress=end") == 0 || strcmp(*line, "progress=end\r") == 0) {
+                finished = 1;
+            }
+        }
+        g_strfreev(lines);
+    }
+    if (error) {
+        g_error_free(error);
+    }
+    free_ffmpeg_run(&run);
+    if (!finished || frames != expected_frames) {
+        LOG_WARN("%s: archive verification failed profile=%s expected=%d decoded=%d\n",
+                 __func__, profile_id, expected_frames, frames);
+        set_last_error("Archive frame verification failed for %s", profile_id);
+        return 0;
+    }
+    return 1;
+}
+
+static int generate_mp4(const char* profile_id, int fps, const char* output_path, MediaKind kind, int force, int report_status,
+                        cJSON** archive_metadata) {
     long long started_ms = monotonic_ms();
     RecordingSnapshot snapshot;
     if (!media_ffmpeg_available()) {
@@ -1253,10 +1355,20 @@ static int generate_mp4(const char* profile_id, int fps, const char* output_path
         return 0;
     }
 
-    if (!get_recording_snapshot(profile_id, fps, &snapshot) || !ensure_cache_dir(profile_id)) {
+    if (!get_recording_snapshot(profile_id, fps, &snapshot, archive_metadata) || !ensure_cache_dir(profile_id)) {
         LOG_WARN("%s: precheck failed kind=%s profile=%s err=%s\n", __func__, media_kind_name(kind), profile_id ? profile_id : "(null)", media_last_error());
         g_mutex_unlock(&encode_mutex);
         return 0;
+    }
+    if (kind == MEDIA_ARCHIVE) {
+        cJSON* stored_fps = cJSON_GetObjectItem(*archive_metadata, "fps");
+        cJSON* images = cJSON_GetObjectItem(*archive_metadata, "images");
+        if (!cJSON_IsNumber(stored_fps) || stored_fps->valueint != fps ||
+            !cJSON_IsNumber(images) || images->valueint != snapshot.frames) {
+            set_last_error("Archive recording metadata changed or is inconsistent for %s", profile_id);
+            g_mutex_unlock(&encode_mutex);
+            return 0;
+        }
     }
 
     LOG("%s: start kind=%s profile=%s fps=%d frames=%d size_bytes=%lld\n",
@@ -1341,10 +1453,39 @@ static int generate_mp4(const char* profile_id, int fps, const char* output_path
 
     int media_job = report_status;
 
+    if (kind == MEDIA_ARCHIVE) {
+        if (!archive_source(profile_id, &fps, snapshot.frames, export_base_path,
+                            sizeof(export_base_path), &start_number, &frame_count)) {
+            g_mutex_unlock(&encode_mutex);
+            return 0;
+        }
+        snapshot.fps = fps;
+        cJSON_SetNumberValue(cJSON_GetObjectItem(*archive_metadata, "fps"), fps);
+        snprintf(fps_arg, sizeof(fps_arg), "%d", fps);
+        if (frame_count == 0) {
+            if (media_job) {
+                set_media_encode_status_active("Verifying archive", profile_id, fps, snapshot.frames);
+            }
+            int copied = remux_copy_video(export_base_path, output_path) &&
+                         validate_archive_video(profile_id, output_path, snapshot.frames);
+            if (!copied) {
+                unlink(output_path);
+            } else {
+                clear_last_error();
+            }
+            if (media_job) {
+                set_media_encode_status_done(copied, copied ? "Archive ready" : media_last_error());
+            }
+            g_mutex_unlock(&encode_mutex);
+            return copied;
+        }
+    }
+
     // Frame files can start at a higher index after incremental cleanup.
     char first_frame_path[1024];
-    if (!storage_frame_path(first_frame_path, sizeof(first_frame_path), profile_id, (unsigned)start_number) ||
-        access(first_frame_path, R_OK) != 0) {
+    if (kind != MEDIA_ARCHIVE &&
+        (!storage_frame_path(first_frame_path, sizeof(first_frame_path), profile_id, (unsigned)start_number) ||
+         access(first_frame_path, R_OK) != 0)) {
         int first_available = 0;
         int last_available = 0;
         int frame_files = 0;
@@ -1357,25 +1498,11 @@ static int generate_mp4(const char* profile_id, int fps, const char* output_path
                          __func__, media_kind_name(kind), profile_id, finalized_frames);
             }
 
-            // Archiving reads raw frames directly. If earlier frames were already folded into
-            // the export video and purged from disk, prepend that export video instead of
-            // silently building an archive that is missing its earlier portion.
-            if (kind == MEDIA_ARCHIVE && start_number == 1 && first_available > 1) {
-                if (storage_export_path(export_base_path, sizeof(export_base_path), profile_id, fps) &&
-                    file_exists_nonempty(export_base_path)) {
-                    LOG_WARN("%s: archiving with export prefix kind=%s profile=%s prefix=%s purged_through=%d\n",
-                             __func__, media_kind_name(kind), profile_id, export_base_path, first_available - 1);
-                } else {
-                    export_base_path[0] = '\0';
-                }
-            }
-
             // If old frame chunks are already purged and no base video exists to recover from,
             // only a tail clip can be built. Fail fast so playback/archives do not silently
             // start from the middle of the recording timeline.
             if (start_number == 1 && first_available > 1 &&
-                !(kind != MEDIA_ARCHIVE && file_exists_nonempty(output_path)) &&
-                !(kind == MEDIA_ARCHIVE && export_base_path[0])) {
+                !file_exists_nonempty(output_path)) {
                 if (media_job) {
                     set_media_encode_status_done(0, "Full recording unavailable; base video is missing");
                 }
@@ -1391,28 +1518,6 @@ static int generate_mp4(const char* profile_id, int fps, const char* output_path
             LOG_WARN("%s: adjusted frame window kind=%s profile=%s start=%d count=%d files=%d\n",
                      __func__, media_kind_name(kind), profile_id, start_number, frame_count, frame_files);
         } else {
-            /* No raw frames left at all. For an archive that is the normal end state of a
-               profile whose frames have all been folded into the export video already
-               (which is what a midnight archive of a busy profile looks like): the whole
-               recording lives in that video, so copy it instead of reporting an empty
-               recording and losing the day's archive. */
-            if (kind == MEDIA_ARCHIVE &&
-                storage_export_path(export_base_path, sizeof(export_base_path), profile_id, fps) &&
-                file_exists_nonempty(export_base_path)) {
-                int copied = remux_copy_video(export_base_path, output_path);
-                LOG("%s: archived from export video kind=%s profile=%s source=%s ok=%d elapsed_ms=%lld\n",
-                    __func__, media_kind_name(kind), profile_id, export_base_path, copied,
-                    monotonic_ms() - started_ms);
-                if (media_job) {
-                    set_media_encode_status_done(copied, copied ? "Archive ready" : media_last_error());
-                }
-                if (copied) {
-                    clear_last_error();
-                }
-                g_mutex_unlock(&encode_mutex);
-                return copied;
-            }
-
             if (media_job) {
                 set_media_encode_status_done(0, "No frame files available");
             }
@@ -1775,6 +1880,20 @@ retry_encode:
         return 0;
     }
 
+    if (kind == MEDIA_ARCHIVE) {
+        if (media_job) {
+            set_media_encode_status_active("Verifying archive", profile_id, fps, snapshot.frames);
+        }
+        if (!validate_archive_video(profile_id, output_path, snapshot.frames)) {
+            if (media_job) {
+                set_media_encode_status_done(0, media_last_error());
+            }
+            unlink(output_path);
+            g_mutex_unlock(&encode_mutex);
+            return 0;
+        }
+    }
+
     if (kind != MEDIA_ARCHIVE) {
         delete_frame_range(profile_id, start_number, start_number + frame_count - 1);
         if (!save_incremental_state(state_path, profile_id, kind, fps, snapshot.frames)) {
@@ -1820,6 +1939,12 @@ retry_encode:
 // only ever be touched by the periodic sweep or an explicit Download (both use generate_mp4()'s
 // proper -g/-sc_threshold-tuned encode), never by how many times someone clicks Play.
 int media_generate_preview(const char* profile_id, int fps, char* out_path, size_t out_len, int allow_rebuild) {
+    g_autofree char* key = recording_store_live_key(profile_id);
+    if (!key) {
+        set_last_error("Invalid recording profile %s", profile_id);
+        return 0;
+    }
+    profile_id = key;
     long long preview_started_ms = monotonic_ms();
     if (!media_ffmpeg_available()) {
         set_last_error("ffmpeg not available for %s", profile_id);
@@ -1828,7 +1953,7 @@ int media_generate_preview(const char* profile_id, int fps, char* out_path, size
     fps = clamp_fps(fps);
 
     RecordingSnapshot snapshot;
-    if (!get_recording_snapshot(profile_id, fps, &snapshot)) {
+    if (!get_recording_snapshot(profile_id, fps, &snapshot, NULL)) {
         return 0;
     }
 
@@ -1935,7 +2060,7 @@ int media_generate_preview(const char* profile_id, int fps, char* out_path, size
     // Export processing may have run while this preview waited for the encoder, replacing
     // the base video and deleting raw frames. Re-read every input that determines the merge
     // range under the lock so the preview cannot be built from a stale pre-lock snapshot.
-    if (!get_recording_snapshot(profile_id, fps, &snapshot)) {
+    if (!get_recording_snapshot(profile_id, fps, &snapshot, NULL)) {
         g_mutex_unlock(&encode_mutex);
         return 0;
     }
@@ -2256,20 +2381,24 @@ int media_generate_preview(const char* profile_id, int fps, char* out_path, size
 }
 
 int media_generate_export(const char* profile_id, int fps, char* out_path, size_t out_len) {
+    g_autofree char* key = recording_store_live_key(profile_id);
     fps = clamp_fps(fps);
-    if (!storage_export_path(out_path, out_len, profile_id, fps)) {
+    if (!key || !storage_export_path(out_path, out_len, key, fps)) {
         set_last_error("Failed to build export path for %s", profile_id);
         return 0;
     }
-    return generate_mp4(profile_id, fps, out_path, MEDIA_EXPORT, 0, 1);
+    return generate_mp4(key, fps, out_path, MEDIA_EXPORT, 0, 1, NULL);
 }
 
-int media_generate_archive(const char* profile_id, int fps, const char* output_path) {
-    if (!output_path) {
+int media_generate_archive(const char* profile_id, int fps, const char* output_path,
+                           cJSON** recording_metadata) {
+    if (!output_path || !recording_metadata) {
         set_last_error("Invalid archive output path for %s", profile_id);
         return 0;
     }
-    return generate_mp4(profile_id, clamp_fps(fps), output_path, MEDIA_ARCHIVE, 0, 1);
+    *recording_metadata = NULL;
+    return generate_mp4(profile_id, clamp_fps(fps), output_path, MEDIA_ARCHIVE, 0, 1,
+                        recording_metadata);
 }
 
 // Estimates the final export MP4 size from the currently-encoded video's own bytes-per-frame,
@@ -2282,7 +2411,8 @@ long long media_estimate_export_size(const char* profile_id, int fps, int curren
     fps = clamp_fps(fps);
 
     char export_path[1024];
-    if (!storage_export_path(export_path, sizeof(export_path), profile_id, fps)) {
+    g_autofree char* key = recording_store_live_key(profile_id);
+    if (!key || !storage_export_path(export_path, sizeof(export_path), key, fps)) {
         return -1;
     }
 
@@ -2614,11 +2744,12 @@ int media_import_avi_to_live_mp4(const char* input_path, const char* profile_id,
 int media_process_pending(const char* profile_id, int fps) {
     char output_path[1024];
     fps = clamp_fps(fps);
-    if (!storage_export_path(output_path, sizeof(output_path), profile_id, fps)) {
+    g_autofree char* key = recording_store_live_key(profile_id);
+    if (!key || !storage_export_path(output_path, sizeof(output_path), key, fps)) {
         set_last_error("Failed to build export path for %s", profile_id);
         return 0;
     }
-    return generate_mp4(profile_id, fps, output_path, MEDIA_EXPORT, 0, 0);
+    return generate_mp4(key, fps, output_path, MEDIA_EXPORT, 0, 0, NULL);
 }
 
 // Bypasses the incremental-batch deferral so every currently captured frame is
@@ -2626,15 +2757,17 @@ int media_process_pending(const char* profile_id, int fps) {
 int media_process_pending_force(const char* profile_id, int fps) {
     char output_path[1024];
     fps = clamp_fps(fps);
-    if (!storage_export_path(output_path, sizeof(output_path), profile_id, fps)) {
+    g_autofree char* key = recording_store_live_key(profile_id);
+    if (!key || !storage_export_path(output_path, sizeof(output_path), key, fps)) {
         set_last_error("Failed to build export path for %s", profile_id);
         return 0;
     }
-    return generate_mp4(profile_id, fps, output_path, MEDIA_EXPORT, 1, 1);
+    return generate_mp4(key, fps, output_path, MEDIA_EXPORT, 1, 1, NULL);
 }
 
 int media_reencode_export(const char* profile_id, int old_fps, int new_fps) {
-    if (!profile_id) {
+    g_autofree char* key = recording_store_live_key(profile_id);
+    if (!key) {
         set_last_error("Invalid profile id for %s", "reencode");
         return 0;
     }
@@ -2649,6 +2782,7 @@ int media_reencode_export(const char* profile_id, int old_fps, int new_fps) {
         return 0;
     }
 
+    profile_id = key;
     char old_path[1024];
     char new_path[1024];
     if (!storage_export_path(old_path, sizeof(old_path), profile_id, old_fps) ||
@@ -2691,10 +2825,12 @@ int media_reencode_export(const char* profile_id, int old_fps, int new_fps) {
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        old_path,
         "-r",
         fps_arg,
+        "-i",
+        old_path,
+        "-fps_mode",
+        "passthrough",
         "-c:v",
         "libx264",
         "-preset",
@@ -2757,15 +2893,19 @@ int media_reencode_export(const char* profile_id, int old_fps, int new_fps) {
 
     char old_state_path[1200];
     char new_state_path[1200];
-    if (build_incremental_state_path(old_state_path, sizeof(old_state_path), old_path) &&
-        build_incremental_state_path(new_state_path, sizeof(new_state_path), new_path)) {
-        int finalized_frames = 0;
-        int state_fps = 0;
-        if (load_incremental_state(old_state_path, &finalized_frames, &state_fps)) {
-            save_incremental_state(new_state_path, profile_id, MEDIA_EXPORT, new_fps, finalized_frames);
-        }
-        unlink(old_state_path);
+    int finalized_frames = 0;
+    int state_fps = 0;
+    if (!build_incremental_state_path(old_state_path, sizeof(old_state_path), old_path) ||
+        !build_incremental_state_path(new_state_path, sizeof(new_state_path), new_path) ||
+        !load_incremental_state(old_state_path, &finalized_frames, &state_fps) ||
+        !save_incremental_state(new_state_path, profile_id, MEDIA_EXPORT, new_fps, finalized_frames)) {
+        unlink(new_path);
+        set_last_error("Failed to move export state for %s; retained original export", profile_id);
+        set_reencode_status_done(0, media_last_error());
+        g_mutex_unlock(&encode_mutex);
+        return 0;
     }
+    unlink(old_state_path);
 
     char old_meta_path[1200];
     if (build_metadata_path(old_meta_path, sizeof(old_meta_path), old_path)) {

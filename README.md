@@ -162,7 +162,8 @@ It shows both:
 
 - **Play** prepares any pending frames and plays the recording from the beginning.
 - **Export MP4** downloads the current recording as an MP4 file.
-- **Archive now** creates an archive immediately and clears active media after success.
+- **Archive now** seals the active recording and starts a fresh one. If publishing fails, the
+  sealed recording stays on disk for retry.
 - **Reset media** removes captured media while keeping the recording settings.
 - **Edit settings** opens the recording settings dialog.
 - **Delete recording** removes the recording and its related media.
@@ -217,6 +218,8 @@ Available options include:
 Use **No Archive** when the recording should keep running without automatic archive splits.
 
 Use daily, weekly, or monthly archives when the integrator wants regular MP4 archive files.
+Scheduled recordings split at local midnight (Monday for weekly, the first day of the month
+for monthly). An archive can finish later if the encoder is busy, without including new captures.
 
 ---
 
@@ -275,6 +278,21 @@ The About page shows:
 ---
 
 ## History
+
+### 3.2.0
+- Downloads use `Name_YYYY-MM-DD_1-day.mp4` (or `7-days`). Archive dates use the
+  local archive cutoff; live exports use the download date. Duration is the captured
+  first-to-last time span rounded up to whole days, with a minimum of one.
+- New manual and scheduled archives use `Name_YYYY-MM-DD_1days.mp4` (or
+  `7days`) in the archive list, on disk, and for downloads. Existing archives retain
+  their stored names; the archive list shows the download name when it can be derived.
+  Internal archive IDs
+  and hidden staging files keep retries safe; an existing different archive is never overwritten.
+- Write the archive index atomically and retain the sealed recording if the index cannot be saved.
+- Check archive frame coverage and decoded frame count against the snapshot used for its index.
+  Verification decodes the finished video and can increase archive processing time.
+- Start a fresh live recording at the local calendar cutoff, even if the encoder is busy.
+  Sealed recordings are queued on disk and retried after restart or an archive failure.
 
 ### 3.1.8
 - Reduced the bundled FFmpeg executable by enabling only the media formats, codecs, filters and protocols used by Timelapse.
